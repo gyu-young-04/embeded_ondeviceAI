@@ -16,6 +16,13 @@
    --mined 를 주면 mine_hard.py 가 찾은 '모델이 실제로 놓친 사람'의 사진을 --mined-extra 번 더 넣고,
    그 사람 주변 확대 사진을 --mined-crop 장 넣는다.
 4. --full 을 주면 dev 사진도 학습에 넣는다 (설정을 다 정한 뒤 마지막 재학습용). 이때 dev 점수는 믿을 수 없다.
+5. 자전거 붙여넣기 (--cyc-paste N)
+   자전거가 없는 학습 사진 N장을 골라, 다른 사진의 자전거 박스를 잘라 1~2개 붙인 새 사진을 만든다.
+   Ultralytics 의 copy_paste 는 물체 윤곽(mask)이 있어야 해서 박스만 있는 KITTI 에서는 작동하지 않는다.
+   - 붙일 자전거: 안 가려지고(occluded 0) 거의 안 잘리고(truncated ≤ 0.15) 높이 25픽셀 넘는 것만
+   - 위치·크기: 원래 사진에서의 자리 그대로 (카메라 높이가 같아서 '아래쪽 = 가깝다 = 크다'가 그대로 맞는다)
+   - 기존 물체·DontCare·먼저 붙인 자전거와 겹치면 다른 자전거로 다시 시도
+   - 가장자리 몇 픽셀은 섞어서 네모난 붙임 자국을 줄인다
 
 - train 사진만 바꾼다. dev(학습 중 검증)·eval(채점)은 원본 그대로 쓴다.
 - 결과: <out>/images, <out>/labels, <out>/train.txt, <out>/kitti_dc.yaml
@@ -114,6 +121,57 @@ def make_crop(img, objects, classes, target, zoom, rng):
     return crop, lines
 
 
+CYC = CLASS_NAMES.index("Cyclist")
+
+
+def paste_sources(train_imgs, kitti_label):
+    """붙여넣기에 쓸 자전거 (사진 경로, 박스) 목록. 안 가려지고 거의 안 잘리고 25픽셀 넘는 것만."""
+    sources = []
+    for img_path in train_imgs:
+        for row in (kitti_label / f"{img_path.stem}.txt").read_text().splitlines():
+            parts = row.split()
+            if (parts and parts[0] == "Cyclist" and int(float(parts[2])) == 0 and float(parts[1]) <= 0.15
+                    and float(parts[7]) - float(parts[5]) > 25):
+                sources.append((img_path, [float(v) for v in parts[4:8]]))
+    return sources
+
+
+def overlaps(box, others):
+    return any(min(box[2], o[2]) > max(box[0], o[0]) and min(box[3], o[3]) > max(box[1], o[1]) for o in others)
+
+
+def blend_patch(img, patch, x1, y1, feather):
+    """patch 를 img 의 (x1, y1) 에 붙인다. 가장자리 feather 픽셀은 바깥으로 갈수록 원래 배경이 더 보이게 섞는다."""
+    ph, pw = patch.shape[:2]
+    ramp_y = np.minimum(np.arange(ph), np.arange(ph)[::-1]) + 1
+    ramp_x = np.minimum(np.arange(pw), np.arange(pw)[::-1]) + 1
+    alpha = np.clip(np.minimum.outer(ramp_y, ramp_x) / (feather + 1), 0, 1)[..., None]
+    region = img[y1:y1 + ph, x1:x1 + pw].astype(np.float32)
+    img[y1:y1 + ph, x1:x1 + pw] = (alpha * patch + (1 - alpha) * region).round().astype(np.uint8)
+
+
+def make_paste(img, blocked, sources, rng, n_paste, feather=3, tries=20):
+    """img 에 자전거를 n_paste 개 붙이고 (사진, 새 YOLO 라벨 줄들)을 돌려준다. 하나도 못 붙이면 None."""
+    h, w = img.shape[:2]
+    out, lines, blocked = img.copy(), [], list(blocked)
+    for _ in range(n_paste):
+        for _ in range(tries):
+            src_path, box = sources[int(rng.integers(len(sources)))]
+            x1, y1 = int(np.floor(box[0])), int(np.floor(box[1]))
+            x2, y2 = int(np.ceil(box[2])), int(np.ceil(box[3]))
+            if x1 < 0 or y1 < 0 or x2 > w or y2 > h or overlaps((x1, y1, x2, y2), blocked):
+                continue
+            src = np.array(Image.open(src_path).convert("RGB"))
+            if x2 > src.shape[1] or y2 > src.shape[0]:
+                continue
+            blend_patch(out, src[y1:y2, x1:x2].astype(np.float32), x1, y1, feather)
+            blocked.append((x1, y1, x2, y2))
+            lines.append(f"{CYC} {(x1 + x2) / 2 / w:.6f} {(y1 + y2) / 2 / h:.6f} {(x2 - x1) / w:.6f} "
+                         f"{(y2 - y1) / h:.6f}\n")
+            break
+    return (out, lines) if lines else None
+
+
 def link(src, dst):
     if dst.exists() or dst.is_symlink():
         dst.unlink()
@@ -138,10 +196,13 @@ def main():
     parser.add_argument("--mined-crop", type=int, default=2, help="놓친 사람 주변 확대 사진 몇 장")
     parser.add_argument("--full", action="store_true", help="dev 사진도 학습에 넣기 (마지막 재학습용)")
     parser.add_argument("--no-dup", action="store_true", help="--dup 1 과 같음")
+    parser.add_argument("--cyc-paste", type=int, default=0, help="자전거를 붙인 사진을 몇 장 만들지 (0 = 안 함)")
+    parser.add_argument("--cyc-max", type=int, default=2, help="사진 한 장에 자전거를 최대 몇 개 붙일지")
     args = parser.parse_args()
     if args.no_dup:
         args.dup = 1
     assert args.dup >= 1 and args.hard_dup >= 0 and args.crop >= 0 and args.crop_zoom > 1
+    assert args.cyc_paste >= 0 and args.cyc_max >= 1
 
     kitti_label = Path(args.kitti) / "training" / "label_2"
     src = Path(args.src)
@@ -201,6 +262,29 @@ def main():
                     (out / "labels" / f"{image_id}_{tag}{k}.txt").write_text("".join(made[1]))
                     lines.append(crop_img)
                     n_crop += 1
+
+    n_paste, n_pasted = 0, 0
+    if args.cyc_paste:
+        sources = paste_sources(train_imgs, kitti_label)
+        targets = [p for p in train_imgs
+                   if CYC not in {int(r.split()[0]) for r in (src / "labels" / f"{p.stem}.txt").read_text().splitlines()
+                                  if r.strip()}]
+        prng = np.random.default_rng(1)   # 위의 확대 사진과 따로 (붙여넣기를 켜도 확대 사진은 그대로)
+        for i in prng.permutation(len(targets))[:args.cyc_paste]:
+            image_id = targets[i].stem
+            dontcare, objects, _, _ = read_boxes(kitti_label / f"{image_id}.txt")
+            img = np.array(Image.open(out / "images" / f"{image_id}.png").convert("RGB"))   # DontCare 가린 사진
+            made = make_paste(img, dontcare + objects, sources, prng, int(prng.integers(1, args.cyc_max + 1)))
+            if made is None:
+                continue
+            paste_img = out / "images" / f"{image_id}_cp.png"
+            Image.fromarray(made[0]).save(paste_img)
+            (out / "labels" / f"{image_id}_cp.txt").write_text(
+                (src / "labels" / f"{image_id}.txt").read_text() + "".join(made[1]))
+            lines.append(paste_img)
+            n_paste += 1
+            n_pasted += len(made[1])
+        print(f"자전거 붙여넣기: 후보 자전거 {len(sources)}개 → 사진 {n_paste}장에 {n_pasted}개 붙임")
 
     (out / "train.txt").write_text("".join(f"{p}\n" for p in lines))
     # dev(검증)는 원본 그대로: 채점 조건과 같게

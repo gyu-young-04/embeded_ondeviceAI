@@ -116,12 +116,22 @@ def make_session(model_path, threads=None):
     return ort.InferenceSession(str(model_path), opts, providers=providers)
 
 
-def predict_folder(model_path, image_dir, ids, out_dir, iou_thr=NMS_IOU):
-    predict_folder_nms(model_path, image_dir, ids, {iou_thr: out_dir})
+def run_flip_tta(sess, name, x):
+    """좌우 뒤집기 TTA: 원본과 좌우로 뒤집은 입력을 둘 다 돌리고, 뒤집은 쪽 박스를 되돌려 후보를 합친다.
+    합친 후보는 postprocess 의 NMS 가 정리한다. 추론 시간은 약 2배."""
+    output = sess.run(None, {name: x})[0]
+    flipped = sess.run(None, {name: np.ascontiguousarray(x[..., ::-1])})[0].copy()
+    flipped[:, 0, :] = x.shape[3] - flipped[:, 0, :]   # 박스 중심 x 되돌리기 (여백까지 통째로 뒤집어서 정확히 맞음)
+    return np.concatenate([output, flipped], axis=2)
 
 
-def predict_folder_nms(model_path, image_dir, ids, out_dirs):
-    """모델은 한 번만 돌리고, NMS IoU 값마다 다른 폴더에 예측을 쓴다. out_dirs = {iou: 폴더}"""
+def predict_folder(model_path, image_dir, ids, out_dir, iou_thr=NMS_IOU, flip=False):
+    predict_folder_nms(model_path, image_dir, ids, {iou_thr: out_dir}, flip=flip)
+
+
+def predict_folder_nms(model_path, image_dir, ids, out_dirs, flip=False):
+    """모델은 한 번만 돌리고, NMS IoU 값마다 다른 폴더에 예측을 쓴다. out_dirs = {iou: 폴더}
+    flip=True 면 좌우 뒤집기 TTA (run_flip_tta)."""
     sess = make_session(model_path)
     inp = sess.get_inputs()[0]
     height, width = inp.shape[2], inp.shape[3]
@@ -130,7 +140,7 @@ def predict_folder_nms(model_path, image_dir, ids, out_dirs):
         d.mkdir(parents=True, exist_ok=True)
     for image_id in ids:
         x, orig_shape, info = preprocess(Path(image_dir) / f"{image_id}.png", height, width)
-        output = sess.run(None, {inp.name: x})[0]
+        output = run_flip_tta(sess, inp.name, x) if flip else sess.run(None, {inp.name: x})[0]
         for iou, d in out_dirs.items():
             dets = postprocess(output, orig_shape, info, iou_thr=iou)
             (d / f"{image_id}.txt").write_text(to_kitti_lines(dets))
